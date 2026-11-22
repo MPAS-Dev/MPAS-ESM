@@ -29,6 +29,9 @@ OPTIONS
       build with regional coupling support - MOM6
   --remove
       removes existing build
+  --reprod
+      build MPAS with strict floating-point reproducibility; off by default
+      because it costs performance
   -v, --verbose
       build with verbose output
 
@@ -59,9 +62,24 @@ Settings:
   PLATFORM = ${PLATFORM}
   REGIONAL = ${REGIONAL}
   REMOVE = ${REMOVE}
+  REPROD = ${REPROD}
   VERBOSE = ${VERBOSE}
 
 EOF_SETTINGS
+}
+
+# render a -DCMAKE_Fortran_FLAGS=... argument from the tokens given, quoting it
+# when it holds more than one token and omitting it entirely when empty
+fortran_flags_arg () {
+  local flags
+  flags=$(echo $*)
+  if [ -z "${flags}" ]; then
+    return 0
+  fi
+  case "${flags}" in
+    *\ *) printf -- "-DCMAKE_Fortran_FLAGS='%s'" "${flags}" ;;
+    *)    printf -- "-DCMAKE_Fortran_FLAGS=%s" "${flags}" ;;
+  esac
 }
 
 # process required arguments
@@ -81,6 +99,7 @@ MPAS_USE_PIO=OFF
 PLATFORM="derecho"
 REGIONAL=false
 REMOVE=false
+REPROD=false
 VERBOSE=true
 
 # check arguments and set their values
@@ -106,6 +125,8 @@ while :; do
     --regional=?*|--regional=) usage_error "$1 argument ignored." ;;
     --remove) REMOVE=true ;;
     --remove=?*|--remove=) usage_error "$1 argument ignored." ;;
+    --reprod) REPROD=true ;;
+    --reprod=?*|--reprod=) usage_error "$1 argument ignored." ;;
     --verbose|-v) VERBOSE=true ;;
     --verbose=?*|--verbose=) usage_error "$1 argument ignored." ;;
     # unknown
@@ -202,6 +223,19 @@ else
   export FFLAGS=""
 fi
 
+# Reproducibility flags, applied to MPAS only. Off by default: Intel defaults to
+# -fp-model=fast and GNU to -ffp-contract=fast, which allow reassociation and FMA
+# contraction. Those are faster but let answers shift with optimization level, PE
+# layout or platform. --reprod pins the stricter model at some cost in speed.
+REPROD_FFLAGS=""
+if [ "${REPROD}" = true ]; then
+  case "${COMPILER}" in
+    intel) REPROD_FFLAGS="-fp-model=precise" ;;
+    gnu)   REPROD_FFLAGS="-ffp-contract=off" ;;
+    *)     printf "\nWARNING: --reprod has no known flags for compiler '${COMPILER}'; ignoring.\n\n" ;;
+  esac
+fi
+
 # Check ESMF version
 esmf_ver=`cat $ESMFMKFILE | grep "ESMF_VERSION_STRING=" | awk -F= '{print $2}'`
 IFS='.' read -r -a arr <<< "$esmf_ver"
@@ -228,11 +262,13 @@ echo "components:" >> esmxBuild.yaml
 echo "  mpas_atm_nuopc:" >> esmxBuild.yaml
 echo "    source_dir: src/MPAS-Model" >> esmxBuild.yaml
 echo "    build_type: $build_type" >> esmxBuild.yaml
+mpas_args="-DMPAS_NUOPC=ON -DMPAS_DOUBLE_PRECISION=OFF -DMPAS_USE_PIO=${MPAS_USE_PIO}"
 if [[ "${DEBUG,,}" == "true" ]]; then
-echo "    build_args: \"-DMPAS_NUOPC=ON -DMPAS_DOUBLE_PRECISION=OFF -DMPAS_USE_PIO=${MPAS_USE_PIO} -DCMAKE_BUILD_TYPE=Debug -DCMAKE_Fortran_FLAGS=-g\"" >> esmxBuild.yaml
+  mpas_args="${mpas_args} -DCMAKE_BUILD_TYPE=Debug $(fortran_flags_arg -g ${REPROD_FFLAGS})"
 else
-echo "    build_args: \"-DMPAS_NUOPC=ON -DMPAS_DOUBLE_PRECISION=OFF -DMPAS_USE_PIO=${MPAS_USE_PIO}\"" >> esmxBuild.yaml
+  mpas_args="${mpas_args} $(fortran_flags_arg ${REPROD_FFLAGS})"
 fi
+echo "    build_args: \"$(echo ${mpas_args})\"" >> esmxBuild.yaml
 echo "    link_paths: ${ESMF_ROOT}/lib" >> esmxBuild.yaml
 if [ "${MPAS_USE_PIO}" = "OFF" ]; then
 echo "    link_libraries: esmf smiolf smiol" >> esmxBuild.yaml
